@@ -10,6 +10,7 @@ import os
 import pathlib
 from pathlib import Path
 import pickle
+import sys
 import tempfile
 from threading import Lock, Thread
 import time
@@ -181,9 +182,44 @@ class DefaultEnv:
         print(f"[base_sim] scene from ROBOT_SCENE: {path}")
         return str(path)
 
+    @staticmethod
+    def claim_scene(xml_path: str) -> None:
+        """Record that this process is using `xml_path`, so nobody overwrites it.
+
+        The generator and the simulator are different processes on the same box,
+        and the generator has no way to know a session is live. Materialising a
+        scene therefore used to change what a RUNNING simulator would load on its
+        next reset -- the real hazard, and one the filename alone never fixed.
+
+        So the loader leaves a claim beside the scene it opened. LEGS'
+        `write_scene_xml` refuses to overwrite a claimed scene unless forced. The
+        claim carries a pid, which makes it self-healing: a crashed session
+        leaves a stale file, and a stale file whose pid is gone is ignored rather
+        than blocking the box forever.
+
+        Best-effort by design. A read-only directory or a race must not stop a
+        simulation from starting -- this protects a human's session, it is not a
+        correctness mechanism.
+        """
+        try:
+            lock = pathlib.Path(xml_path + ".lock")
+            lock.write_text(
+                json.dumps(
+                    {
+                        "pid": os.getpid(),
+                        "started": time.time(),
+                        "argv": " ".join(sys.argv[:3]),
+                    },
+                    indent=1,
+                )
+            )
+        except OSError as exc:  # pragma: no cover - advisory only
+            print(f"[base_sim] could not claim {xml_path}: {exc}")
+
     def init_scene(self):
         """Initialize the default robot scene"""
         xml_path = self.resolve_scene_path(self.config["ROBOT_SCENE"])
+        self.claim_scene(xml_path)
         self.mj_model = mujoco.MjModel.from_xml_path(xml_path)
         self.mj_data = mujoco.MjData(self.mj_model)
         self.mj_model.opt.timestep = self.sim_dt
