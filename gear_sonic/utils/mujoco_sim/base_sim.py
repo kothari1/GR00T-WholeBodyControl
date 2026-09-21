@@ -143,9 +143,47 @@ class DefaultEnv:
 
         return default_dof_properties
 
+    @staticmethod
+    def resolve_scene_path(config_value: str) -> str:
+        """Where to load the scene from, honouring $GROOT_WBC_GENERATED_XML.
+
+        The scene GENERATOR (LEGS `scripts/main/scene_config.py`) already takes
+        `--out` and reads `$GROOT_WBC_GENERATED_XML`, so many scenes can be
+        written side by side -- `probe_scene.xml` and `predicate_probe_scene.xml`
+        sit next to `generated_scene.xml` today. The READER did not, so exactly
+        one scene could ever be *active*: `ROBOT_SCENE` in the wbc config is a
+        fixed relative path, and materialising a new scene meant overwriting
+        whatever a running session would load on its next reset. Honouring the
+        same variable here makes the two ends symmetric, so a session can be
+        pointed at its own scene instead of everyone sharing one file.
+
+        An absolute override is used verbatim; a relative one is resolved
+        against GEAR_SONIC_ROOT, like the config value. The choice is always
+        logged -- a scene silently swapped underneath a run is the failure mode
+        this whole change exists to prevent, and a quiet override would just
+        move it somewhere harder to see.
+        """
+        override = os.environ.get("GROOT_WBC_GENERATED_XML", "").strip()
+        if override:
+            path = pathlib.Path(override)
+            if not path.is_absolute():
+                path = pathlib.Path(GEAR_SONIC_ROOT) / path
+            print(f"[base_sim] scene from $GROOT_WBC_GENERATED_XML: {path}")
+            if not path.exists():
+                raise FileNotFoundError(
+                    f"$GROOT_WBC_GENERATED_XML points at {path}, which does not exist. "
+                    f"Refusing to silently fall back to ROBOT_SCENE "
+                    f"({config_value}) -- that would run a different scene than "
+                    f"the one you asked for."
+                )
+            return str(path)
+        path = pathlib.Path(GEAR_SONIC_ROOT) / config_value
+        print(f"[base_sim] scene from ROBOT_SCENE: {path}")
+        return str(path)
+
     def init_scene(self):
         """Initialize the default robot scene"""
-        xml_path = str(pathlib.Path(GEAR_SONIC_ROOT) / self.config["ROBOT_SCENE"])
+        xml_path = self.resolve_scene_path(self.config["ROBOT_SCENE"])
         self.mj_model = mujoco.MjModel.from_xml_path(xml_path)
         self.mj_data = mujoco.MjData(self.mj_model)
         self.mj_model.opt.timestep = self.sim_dt
