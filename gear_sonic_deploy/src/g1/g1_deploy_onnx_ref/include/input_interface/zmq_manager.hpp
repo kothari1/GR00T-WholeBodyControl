@@ -27,7 +27,19 @@
  *
  * If no planner message arrives within 1 second (PLANNER_TIMEOUT), the manager
  * automatically resets the locomotion to IDLE and clears upper-body / hand-joint
- * control flags.
+ * control flags. If VR 3-point control was on, the applied wrist/head pose ramps
+ * to the deploy defaults over VR_RAMP_SECONDS and then the encoder drops to
+ * mode 0, where the arms follow the planner motion as after any mode-0 timeout
+ * (BUG-125: before this the last VR pose was held indefinitely in mode 1).
+ *
+ * ## VR 3-point (encoder mode 1)
+ *
+ * A planner message carrying `vr_position[9]` (and optionally
+ * `vr_orientation[12]`, `vr_compliance[3]`) asks for 3-point control. The
+ * callback only records it; the input thread applies it (UpdateVr3Point), ramping
+ * in from the defaults and ramping out on timeout or on a message without
+ * `vr_position`. Between ramps the encoder receives the message's values
+ * unmodified. Stop, emergency stop and mode switches drop it at once.
  *
  * ## Keyboard Shortcuts (via stdin)
  *
@@ -51,6 +63,7 @@
 #include <thread>
 #include <chrono>
 #include <mutex>
+#include <algorithm>
 
 #include "input_interface.hpp"
 #include "input_command.hpp"
@@ -74,6 +87,27 @@
 class ZMQManager : public InputInterface {
   public:
     static constexpr bool DEBUG_LOGGING = false;
+
+    /// The deploy's VR 3-point defaults (`InputInterface::GetVR3PointPosition`
+    /// returns these whenever 3-point control is off). The callback fills an
+    /// omitted `vr_orientation` with them, and the BUG-125 ramp-out ends on them.
+    static constexpr std::array<double, 9> kDefaultVrPosition = {
+        0.0903,  0.1615, -0.2411,   // left wrist xyz
+        0.1280, -0.1522, -0.2461,   // right wrist xyz
+        0.0241, -0.0081,  0.4028};  // head xyz
+    static constexpr std::array<double, 12> kDefaultVrOrientation = {
+        0.7295,  0.3145,  0.5533, -0.2506,   // left quat (w,x,y,z)
+        0.7320, -0.2639,  0.5395,  0.3217,   // right quat (w,x,y,z)
+        0.9991,  0.011,   0.0402, -0.0002};  // head quat (w,x,y,z)
+
+    /// BUG-125: 3-point control never starts or stops with a step. Entering
+    /// blends from the deploy defaults to the commanded pose, and leaving
+    /// (planner timeout, or a planner message without `vr_position`) blends from
+    /// the last applied pose to the defaults before the encoder drops to mode 0.
+    /// Wall-clock seconds, so independent of the input-thread rate.
+    static constexpr double VR_RAMP_SECONDS = 2.0;
+
+    enum class VrState { OFF, RAMP_IN, ACTIVE, RAMP_OUT };
 
     enum class ManagedMode {
       PLANNER = 0,         // Planner-only mode (self-managed planner topic)
@@ -236,6 +270,10 @@ class ZMQManager : public InputInterface {
           ManagedMode new_mode = latest_command_.planner ? ManagedMode::PLANNER : ManagedMode::STREAMED_MOTION;
           
           if (new_mode != active_mode_) {
+            // A mode switch is a safety reset: whatever 3-point pose the planner
+            // last applied must not survive into the other mode, or back (BUG-125).
+            ResetVr3Point();
+
             // Trigger safety reset on mode switch
             TriggerSafetyReset();
             if (pose_interface_) {
@@ -244,6 +282,7 @@ class ZMQManager : public InputInterface {
 
             if (new_mode == ManagedMode::PLANNER) {
               std::cout << "[ZMQManager] Switched to: PLANNER mode (safety reset)" << std::endl;
+              std::lock_guard<std::mutex> planner_lock(planner_mutex_);
               if (latest_planner_message_.valid) {
                 constexpr auto PLANNER_MESSAGE_TIMEOUT = std::chrono::milliseconds(100);
                 auto time_since_last_planner = std::chrono::steady_clock::now() - latest_planner_message_.timestamp;
@@ -324,6 +363,9 @@ class ZMQManager : public InputInterface {
         
         // Clear hand joints control state
         has_hand_joints_ = false;
+
+        // Clear VR 3-point state (BUG-125): control is ending, so no ramp
+        ResetVr3Point();
         
         return;
       }
@@ -347,6 +389,9 @@ class ZMQManager : public InputInterface {
         
         // Clear hand joints control state
         has_hand_joints_ = false;
+
+        // Clear VR 3-point state (BUG-125): control is ending, so no ramp
+        ResetVr3Point();
       }
 
       // Delegate based on current mode
@@ -462,7 +507,10 @@ class ZMQManager : public InputInterface {
               }
               operator_state.play = true;
             }
-            auto current_facing = movement_state_buffer.GetDataWithTime().data->facing_direction;
+            // The planner never stopped, so it is ready now. Leaving this false
+            // kept every getter forwarding to the pose interface's stale
+            // streamed-mode state for the rest of the session (BUG-125 audit).
+            is_planner_ready_ = true;
             std::cout << "[ZMQManager] Safety reset: Planner kept enabled with current state" << std::endl;
           } else {
             // Planner was disabled, set initial movement state
@@ -502,9 +550,13 @@ class ZMQManager : public InputInterface {
 
             is_planner_ready_ = true;
 
-            // Play motion
+            // Play motion. 3-point control was reset with the mode switch, so the
+            // encoder starts in mode 0 whatever planner_motion carried before.
             {
               std::lock_guard<std::mutex> lock(current_motion_mutex);
+              if (current_motion->GetEncodeMode() == 1) {
+                current_motion->SetEncodeMode(0);
+              }
               operator_state.play = true;
             }
           }
@@ -566,6 +618,11 @@ class ZMQManager : public InputInterface {
       // Apply planner commands if planner is ready
       if (planner_state.enabled && planner_state.initialized) {
         std::lock_guard<std::mutex> lock(planner_mutex_);
+
+        // What this tick asks of 3-point control; applied after the branch below.
+        const std::array<double, 9>* vr_target_position = nullptr;
+        const std::array<double, 12>* vr_target_orientation = nullptr;
+        bool vr_release = false;
         
         // Check for planner timeout (1 second)
         constexpr auto PLANNER_TIMEOUT = std::chrono::milliseconds(1000);
@@ -579,6 +636,15 @@ class ZMQManager : public InputInterface {
           // Update hand joints control state based on this message
           has_hand_joints_ = latest_planner_message_.left_hand_joints.has_value() || 
                              latest_planner_message_.right_hand_joints.has_value();
+
+          // A message with vr_position asks for 3-point control; one without
+          // asks to leave it (through the ramp, never a step).
+          if (latest_planner_message_.vr_position.has_value()) {
+            vr_target_position = &latest_planner_message_.vr_position.value();
+            vr_target_orientation = &latest_planner_message_.vr_orientation;
+          } else {
+            vr_release = true;
+          }
 
           MovementState mode_state(
             latest_planner_message_.mode,
@@ -615,6 +681,12 @@ class ZMQManager : public InputInterface {
 
           has_hand_joints_ = false;
 
+          // BUG-125: the stalled publisher's last wrist pose must not persist.
+          // Ramp it out to the deploy defaults; UpdateVr3Point then drops the
+          // encoder to mode 0, where the arms follow the planner motion --
+          // exactly where a mode-0 timeout leaves them.
+          vr_release = true;
+
           auto current_facing = movement_state_buffer.GetDataWithTime().data->facing_direction;
           MovementState idle_state(
             static_cast<int>(LocomotionMode::IDLE),
@@ -636,6 +708,9 @@ class ZMQManager : public InputInterface {
           }
           
         }
+
+        UpdateVr3Point(std::chrono::steady_clock::now(), vr_target_position,
+                       vr_target_orientation, vr_release);
       }
 
       if (has_vr_3point_control_ && !last_has_vr_3point_control_) {
@@ -653,6 +728,148 @@ class ZMQManager : public InputInterface {
         }
       }
       last_has_vr_3point_control_ = has_vr_3point_control_;
+    }
+
+    /**
+     * @brief Advance the 3-point state machine one input tick (BUG-125).
+     *
+     * The only writer of `has_vr_3point_control_` and of the VR 3-point buffers
+     * while in PLANNER mode, and it runs on the input thread. States:
+     *
+     *   OFF      -- encoder in mode 0, buffers untouched (getters return defaults).
+     *   RAMP_IN  -- blending from where the arms were told to be (the defaults, or
+     *               a ramp-out in progress) to the live commanded pose.
+     *   ACTIVE   -- the commanded pose, unmodified. This is the only state the
+     *               route-(d) equivalence test exercises, and in it the encoder
+     *               sees exactly what the planner message carried.
+     *   RAMP_OUT -- blending from the last applied pose to the defaults; at the
+     *               end 3-point control is dropped and the encoder goes to mode 0.
+     *
+     * Positions blend linearly, orientations by SLERP, both on a smoothstep of
+     * elapsed wall-clock time over VR_RAMP_SECONDS so the blend starts and ends
+     * at zero velocity.
+     *
+     * @param now                    Tick time (steady clock).
+     * @param target_position        Commanded pose this tick, or nullptr.
+     * @param target_orientation     Commanded orientations this tick (with position).
+     * @param release                True on planner timeout or a message without
+     *                               `vr_position`.
+     */
+    void UpdateVr3Point(std::chrono::steady_clock::time_point now,
+                        const std::array<double, 9>* target_position,
+                        const std::array<double, 12>* target_orientation,
+                        bool release) {
+      if (target_position != nullptr) {
+        vr_target_position_ = *target_position;
+        vr_target_orientation_ = *target_orientation;
+        if (vr_state_ == VrState::OFF || vr_state_ == VrState::RAMP_OUT) {
+          BeginVrRamp(VrState::RAMP_IN, now);
+          std::cout << "[ZMQManager] VR 3-point: ramping in over " << VR_RAMP_SECONDS << " s" << std::endl;
+        }
+      } else if (release && (vr_state_ == VrState::ACTIVE || vr_state_ == VrState::RAMP_IN)) {
+        BeginVrRamp(VrState::RAMP_OUT, now);
+        std::cout << "[ZMQManager] VR 3-point: released, ramping to the default pose over "
+                  << VR_RAMP_SECONDS << " s before encoder mode 0 (BUG-125)" << std::endl;
+      }
+
+      if (vr_state_ == VrState::OFF) {
+        return;
+      }
+
+      const double elapsed = std::chrono::duration<double>(now - vr_ramp_start_).count();
+      const double u = std::clamp(elapsed / VR_RAMP_SECONDS, 0.0, 1.0);
+      const double alpha = u * u * (3.0 - 2.0 * u);  // smoothstep
+
+      switch (vr_state_) {
+        case VrState::ACTIVE:
+          vr_applied_position_ = vr_target_position_;
+          vr_applied_orientation_ = vr_target_orientation_;
+          break;
+        case VrState::RAMP_IN:
+          if (u >= 1.0) {
+            // End on the commanded values themselves, not a blend that rounds
+            // to within an ulp of them.
+            vr_state_ = VrState::ACTIVE;
+            vr_applied_position_ = vr_target_position_;
+            vr_applied_orientation_ = vr_target_orientation_;
+            std::cout << "[ZMQManager] VR 3-point: tracking the commanded pose" << std::endl;
+          } else {
+            BlendVr(vr_target_position_, vr_target_orientation_, alpha, /*align_to_end=*/true);
+          }
+          break;
+        case VrState::RAMP_OUT:
+          BlendVr(kDefaultVrPosition, kDefaultVrOrientation, alpha, /*align_to_end=*/false);
+          if (u >= 1.0) {
+            vr_state_ = VrState::OFF;
+            has_vr_3point_control_ = false;  // encoder -> mode 0 below
+            return;
+          }
+          break;
+        case VrState::OFF:
+          return;
+      }
+
+      // Buffers first, flag second: the control thread must never see the flag
+      // set over a buffer it has not been given yet.
+      vr_3point_position_.SetData(vr_applied_position_);
+      vr_3point_orientation_.SetData(vr_applied_orientation_);
+      // Kept in step for the teleop->planner handover, which reads the pose
+      // interface until the planner is ready.
+      pose_interface_->SetVR3PointPosition(vr_applied_position_);
+      pose_interface_->SetVR3PointOrientation(vr_applied_orientation_);
+      has_vr_3point_control_ = true;
+    }
+
+    /// Start a ramp from the pose currently applied (the defaults when OFF).
+    void BeginVrRamp(VrState next, std::chrono::steady_clock::time_point now) {
+      if (vr_state_ == VrState::OFF) {
+        vr_applied_position_ = kDefaultVrPosition;
+        vr_applied_orientation_ = kDefaultVrOrientation;
+      }
+      vr_ramp_from_position_ = vr_applied_position_;
+      vr_ramp_from_orientation_ = vr_applied_orientation_;
+      vr_ramp_start_ = now;
+      vr_state_ = next;
+    }
+
+    /// vr_applied_* = blend(ramp_from, to, alpha); orientations by shortest-arc SLERP.
+    ///
+    /// q and -q are the same rotation but not the same encoder input, and the
+    /// ROS route sends whichever sign rotation_matrix_to_quat_d produces. So the
+    /// shortest-arc flip is put on the end the encoder does NOT see in mode 1:
+    /// a ramp-in ends exactly on the commanded quaternion (`align_to_end`), and a
+    /// ramp-out starts exactly on the last applied one.
+    void BlendVr(const std::array<double, 9>& to_position,
+                 const std::array<double, 12>& to_orientation, double alpha,
+                 bool align_to_end) {
+      for (size_t i = 0; i < 9; ++i) {
+        vr_applied_position_[i] =
+            vr_ramp_from_position_[i] + alpha * (to_position[i] - vr_ramp_from_position_[i]);
+      }
+      for (size_t k = 0; k < 3; ++k) {
+        const std::array<double, 4> q0 = {
+            vr_ramp_from_orientation_[4 * k + 0], vr_ramp_from_orientation_[4 * k + 1],
+            vr_ramp_from_orientation_[4 * k + 2], vr_ramp_from_orientation_[4 * k + 3]};
+        const std::array<double, 4> q1 = {to_orientation[4 * k + 0], to_orientation[4 * k + 1],
+                                          to_orientation[4 * k + 2], to_orientation[4 * k + 3]};
+        std::array<double, 4> a = quat_unit_d(q0);
+        std::array<double, 4> b = quat_unit_d(q1);
+        if (a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3] < 0.0) {
+          auto& flip = align_to_end ? a : b;
+          for (auto& c : flip) c = -c;
+        }
+        const auto q = quat_slerp_d(a, b, alpha);
+        for (size_t j = 0; j < 4; ++j) {
+          vr_applied_orientation_[4 * k + j] = q[j];
+        }
+      }
+    }
+
+    /// Drop 3-point control at once, with no ramp: for stop, emergency stop and
+    /// mode switches, where control of the arms is ending or changing hands.
+    void ResetVr3Point() {
+      vr_state_ = VrState::OFF;
+      has_vr_3point_control_ = false;
     }
 
     // Callback handlers - just update buffer, no queue
@@ -1000,13 +1217,8 @@ class ZMQManager : public InputInterface {
       bool has_vr_position = (vr_position_idx >= 0);
       bool has_vr_orientation = (vr_orientation_idx >= 0);
       bool has_vr_compliance = (vr_compliance_idx >= 0);
-      // Default values from input_interface.hpp
-      std::array<double, 9> vr_position_values = {0.0903,  0.1615, -0.2411,   // left wrist xyz
-                                                    0.1280, -0.1522, -0.2461,   // right wrist xyz
-                                                    0.0241, -0.0081,  0.4028};  // head xyz
-      std::array<double, 12> vr_orientation_values = {0.7295,  0.3145,  0.5533, -0.2506,   // left quat (w,x,y,z)
-                                                        0.7320, -0.2639,  0.5395,  0.3217,   // right quat (w,x,y,z)
-                                                        0.9991,  0.011,  0.0402, -0.0002};  // head quat (w,x,y,z)
+      std::array<double, 9> vr_position_values = kDefaultVrPosition;
+      std::array<double, 12> vr_orientation_values = kDefaultVrOrientation;
       std::array<double, 3> vr_compliance_values = GetVR3PointCompliance();
       
       if (has_vr_position) {
@@ -1141,50 +1353,17 @@ class ZMQManager : public InputInterface {
           }
       }
 
-      // Handle VR 3-point tracking: vr_position is required, orientation and compliance are optional
-      // If vr_position is present, set has_vr_3point_control_ = true and update all buffers
+      // VR 3-point: vr_position is required, orientation optional (deploy
+      // defaults), compliance optional. The pose is only RECORDED here; the input
+      // thread applies it in UpdateVr3Point(), which owns the watchdog and the
+      // ramps (BUG-125). Writing the buffers from this callback is what let a
+      // stalled publisher leave the arms tracking its last wrist pose.
       if (has_vr_position) {
-        // Always update all three buffers when VR position is present
-        // (orientation and compliance will use defaults if not provided)
-        vr_3point_position_.SetData(vr_position_values);
-        vr_3point_orientation_.SetData(vr_orientation_values);
+        msg.vr_position = vr_position_values;
+        msg.vr_orientation = vr_orientation_values;
         if (has_vr_compliance) {
           SetVR3PointCompliance(vr_compliance_values);
         }
-        has_vr_3point_control_ = true;
-
-        pose_interface_->SetVR3PointPosition(vr_position_values);
-        pose_interface_->SetVR3PointOrientation(vr_orientation_values);
-        pose_interface_->SetVR3PointCompliance(vr_compliance_values);
-        
-        if constexpr (DEBUG_LOGGING) {
-            std::cout << "[ZMQManager] VR 3-point data updated:" << std::endl;
-            std::cout << "  Position (left, right, head): [";
-            for (int j = 0; j < 9; ++j) {
-                if (j > 0) std::cout << ", ";
-                std::cout << std::fixed << std::setprecision(4) << vr_position_values[j];
-            }
-            std::cout << "]" << (has_vr_position ? " (from message)" : " (default)") << std::endl;
-            
-            std::cout << "  Orientation (left quat, right quat, head quat): [";
-            for (int j = 0; j < 12; ++j) {
-                if (j > 0) std::cout << ", ";
-                std::cout << std::fixed << std::setprecision(4) << vr_orientation_values[j];
-            }
-            std::cout << "]" << (has_vr_orientation ? " (from message)" : " (default)") << std::endl;
-            if (has_vr_compliance) {
-              std::cout << "  Compliance (left, right, head): [";
-              for (int j = 0; j < 3; ++j) {
-                  if (j > 0) std::cout << ", ";
-                  std::cout << std::fixed << std::setprecision(4) << vr_compliance_values[j];
-              }
-              std::cout << "]" << (has_vr_compliance ? " (from message)" : " (default)") << std::endl;
-            }
-        }
-      }
-      else {
-        // No VR position provided - disable VR 3-point control
-        has_vr_3point_control_ = false;
       }
 
       // Update buffer directly (no queue) and set timestamp
@@ -1244,6 +1423,18 @@ class ZMQManager : public InputInterface {
     /// Tracks the previous frame's VR-3-point state to detect enable/disable transitions
     /// and automatically toggle encoder mode accordingly.
     bool last_has_vr_3point_control_ = false;
+
+    // ------------------------------------------------------------------
+    // VR 3-point state machine (BUG-125). Input thread only.
+    // ------------------------------------------------------------------
+    VrState vr_state_ = VrState::OFF;
+    std::chrono::steady_clock::time_point vr_ramp_start_{};
+    std::array<double, 9> vr_target_position_ = kDefaultVrPosition;      ///< Latest commanded.
+    std::array<double, 12> vr_target_orientation_ = kDefaultVrOrientation;
+    std::array<double, 9> vr_applied_position_ = kDefaultVrPosition;     ///< What the encoder gets.
+    std::array<double, 12> vr_applied_orientation_ = kDefaultVrOrientation;
+    std::array<double, 9> vr_ramp_from_position_ = kDefaultVrPosition;   ///< Ramp start.
+    std::array<double, 12> vr_ramp_from_orientation_ = kDefaultVrOrientation;
 };
 
 #endif // ZMQ_MANAGER_HPP

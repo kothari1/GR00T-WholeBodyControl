@@ -95,6 +95,17 @@ struct PlannerMessage {
   /// Optional right-hand Dex3 joint positions (7 DOF).
   std::optional<std::array<double, 7>> right_hand_joints;
 
+  /// Optional VR 3-point positions [left wrist xyz, right wrist xyz, head xyz].
+  /// Present iff the message carried `vr_position`; its presence is what asks
+  /// for encoder mode 1. Applied on the input thread, never in the callback
+  /// (BUG-125), so the watchdog and the ramp own what the encoder sees.
+  std::optional<std::array<double, 9>> vr_position;
+
+  /// VR 3-point orientations, quaternions (w,x,y,z) × [left, right, head].
+  /// Meaningful only with `vr_position`; holds the deploy defaults when the
+  /// message omitted `vr_orientation`.
+  std::array<double, 12> vr_orientation{};
+
   /// Desired locomotion speed.  -1.0 means "use the default for the current mode".
   double speed = -1.0;
 
