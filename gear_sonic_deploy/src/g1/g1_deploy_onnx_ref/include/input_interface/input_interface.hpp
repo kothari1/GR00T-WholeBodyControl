@@ -389,6 +389,11 @@ public:
         return {false, {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
     }
 
+    /// @brief Lock-step mode (aora_sim_clock.hpp): block until a command with sequence
+    /// number >= `seq` has been received, or `timeout_s` of wall time passes.
+    /// Interfaces that carry no sequence number have nothing to wait for.
+    virtual bool WaitForCommandSeq(uint32_t /*seq*/, double /*timeout_s*/) { return true; }
+
     /// @brief Get the last update time of the input interface.
     virtual std::optional<std::chrono::steady_clock::time_point> GetLastUpdateTime() const {
         // Return empty optional as a default, implementers should override this if they have a timestamp

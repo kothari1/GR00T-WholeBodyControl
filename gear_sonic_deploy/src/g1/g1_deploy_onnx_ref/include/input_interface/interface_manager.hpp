@@ -196,6 +196,10 @@ class InterfaceManager : public InputInterface {
                              movement_state_buffer, current_motion_mutex);
     }
     
+    bool WaitForCommandSeq(uint32_t seq, double timeout_s) override {
+      return current_ ? current_->WaitForCommandSeq(seq, timeout_s) : true;
+    }
+
     // Override all getters to forward directly to the active interface
     // This makes the manager a transparent proxy that always returns live values
     

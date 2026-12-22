@@ -71,6 +71,7 @@
 #include <msgpack.hpp>
 
 #include "input_interface.hpp"
+#include "../aora_sim_clock.hpp"
 #include "../math_utils.hpp"
 #include "../policy_parameters.hpp"  // For isaaclab_to_mujoco and default_angles
 
@@ -108,6 +109,7 @@ struct ControlGoalMsg {
     bool has_hand_joints = false;  ///< True if hand joint data is present.
     
     double ros_timestamp = 0.0;  ///< ROS time in seconds (for synchronisation with other components).
+    int64_t aora_seq = -1;       ///< Publisher's sequence number (lock-step mode); -1 if absent.
     bool valid = false;           ///< True once the message has been successfully parsed.
 };
 
@@ -299,7 +301,7 @@ public:
         
         // Check for control goal timeout (using steady_clock for monotonic timing)
         if (received_control_goal_.load()) {
-            int64_t current_time_ns = std::chrono::steady_clock::now().time_since_epoch().count();
+            int64_t current_time_ns = aora_sim_clock::now_ns();  // simulated time in lock-step
             int64_t last_msg_time_ns = last_control_goal_time_ns_.load();
             double time_since_last_msg = (current_time_ns - last_msg_time_ns) / 1e9;  // Convert ns to seconds
             if (time_since_last_msg > CONTROL_GOAL_TIMEOUT) {
@@ -830,6 +832,30 @@ public:
         }
     }
 
+    /// Lock-step: spin until a control goal with aora_seq >= seq has been
+    /// received. The simulator only asks for a sequence number after the
+    /// publisher has sent it, so this waits on DDS delivery, nothing else.
+    bool WaitForCommandSeq(uint32_t seq, double timeout_s) override {
+        if (seq == 0) { return true; }
+        const auto deadline = std::chrono::steady_clock::now() +
+            std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(timeout_s));
+        while (last_seq_.load() < static_cast<int64_t>(seq)) {
+            if (node_) {
+                try { rclcpp::spin_some(node_); } catch (const std::exception&) { return false; }
+            }
+            if (last_seq_.load() >= static_cast<int64_t>(seq)) { break; }
+            if (std::chrono::steady_clock::now() > deadline) {
+                std::cerr << "[ROS2 LOCKSTEP] waited " << timeout_s << " s for command seq " << seq
+                          << ", have " << last_seq_.load() << "; proceeding with the stale command" << std::endl;
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+        }
+        return true;
+    }
+
+    int64_t GetLastCommandSeq() const { return last_seq_.load(); }
+
     // Get ROS2 node for external use (e.g., spinning)
     std::shared_ptr<rclcpp::Node> get_node() const { return node_; }
     
@@ -868,6 +894,7 @@ private:
     std::mutex control_goal_mutex_;                     ///< Guards control_goal_buffer_.
     std::atomic<bool> received_control_goal_{false};   ///< True once at least one message arrived.
     std::atomic<int64_t> last_control_goal_time_ns_{0}; ///< Monotonic timestamp of last message (ns).
+    std::atomic<int64_t> last_seq_{-1};                 ///< Highest aora_seq received (lock-step).
     static constexpr double CONTROL_GOAL_TIMEOUT = 1.0; ///< Seconds before a timeout reset.
     
     /// When true, use IK-processed transformation matrices for VR position;
@@ -1045,6 +1072,11 @@ private:
                 }
             }
             
+            // Lock-step sequence number (aora_sim_clock.hpp); ignored otherwise
+            if (map_data.count("aora_seq")) {
+                msg.aora_seq = map_data["aora_seq"].as<int64_t>();
+            }
+
             // Extract base_height_command (double)
             if (map_data.count("base_height_command")) {
                 msg.base_height_command = map_data["base_height_command"].as<double>();
@@ -1211,7 +1243,10 @@ private:
                 }
                 received_control_goal_.store(true);
                 // Update timestamp for timeout tracking (using steady_clock for monotonic timing)
-                last_control_goal_time_ns_.store(std::chrono::steady_clock::now().time_since_epoch().count());
+                last_control_goal_time_ns_.store(aora_sim_clock::now_ns());
+                if (goal_msg.aora_seq >= 0) {
+                    last_seq_.store(goal_msg.aora_seq);
+                }
                 
                 if constexpr (DEBUG_LOGGING) {
                     static int goal_counter = 0;

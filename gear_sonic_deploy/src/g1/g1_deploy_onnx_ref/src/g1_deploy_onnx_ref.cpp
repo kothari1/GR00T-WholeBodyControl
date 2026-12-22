@@ -46,6 +46,8 @@
  *   --policy-fp16         | Use FP16 for policy TensorRT engine
  */
 #include <cmath>
+#include <cstdlib>
+#include <thread>
 #include <cuda_runtime_api.h>
 #include <memory>
 #include <mutex>
@@ -120,6 +122,8 @@
 #endif
 
 #include "../include/output_interface/zmq_output_handler.hpp"
+#include "../include/aora_sim_clock.hpp"
+#include <condition_variable>
 
 #include <cuda_runtime.h>
 #include "../include/state_logger.hpp"
@@ -261,6 +265,22 @@ class G1Deploy {
     CounterDebouncer streaming_data_absent_debouncer_{100, 500, 50, 1};
     RollingStats<1000> streaming_data_delay_rolling_stats_;
     std::unique_ptr<AudioThread> audio_thread_;
+
+    // =========================================================================
+    // AORA lock-step ("sim clock") mode -- see aora_sim_clock.hpp
+    // =========================================================================
+    static constexpr int kParkInput = 1, kParkControl = 2, kParkPlanner = 4, kParkWriter = 8;
+    bool sim_clock_enabled_ = false;              ///< AORA_SIM_CLOCK=1 at start-up
+    std::atomic<bool> sync_requested_{false};     ///< the sim asked for lock-step and we accepted
+    std::atomic<int> parked_{0};                  ///< wall-clock threads currently standing down
+    std::mutex sync_mu_;
+    std::condition_variable sync_cv_;
+    LowState_ sync_lowstate_;                     ///< the step waiting to be processed
+    bool sync_pending_ = false;
+    std::thread sync_thread_;
+    static thread_local bool tls_sync_thread_;
+    uint64_t sync_companion_misses_ = 0;
+    uint64_t sync_seq_misses_ = 0;
     
     // =========================================================================
     // Program state and last commanded actions
@@ -2435,6 +2455,14 @@ class G1Deploy {
         planner_thread_ptr_ =
           CreateRecurrentThreadEx("planner", UT_CPU_ID_NONE, planner_dt_ * 1e6, &G1Deploy::Planner, this);
       }
+
+      const char* sim_clock_env = std::getenv("AORA_SIM_CLOCK");
+      sim_clock_enabled_ = sim_clock_env && std::string(sim_clock_env) == "1";
+      if (sim_clock_enabled_) {
+        sync_thread_ = std::thread(&G1Deploy::SyncLoop, this);
+        sync_thread_.detach();
+        std::cout << "[LOCKSTEP] AORA_SIM_CLOCK=1: will run in lock-step when the simulator asks" << std::endl;
+      }
           
       SetThreadPriority();
     }
@@ -2477,6 +2505,28 @@ class G1Deploy {
 
       low_state_buffer_.SetData(low_state);
 
+      if (sim_clock_enabled_) {
+        const bool wants_sync = low_state.reserve()[1] == aora_sim_clock::kMagic;
+        if (wants_sync) {
+          if (!sync_requested_.load() && program_state_ == ProgramState::CONTROL) {
+            parked_.store(0);
+            sync_requested_.store(true);
+            std::cout << "[LOCKSTEP] simulator asked for lock-step at tick " << low_state.tick()
+                      << "; standing the wall-clock threads down" << std::endl;
+          }
+          if (sync_requested_.load()) {
+            std::lock_guard<std::mutex> lk(sync_mu_);
+            sync_lowstate_ = low_state;
+            sync_pending_ = true;
+          }
+          sync_cv_.notify_one();
+        } else if (sync_requested_.load()) {
+          sync_requested_.store(false);
+          sync_cv_.notify_one();
+          std::cout << "[LOCKSTEP] simulator left lock-step; wall-clock threads resume" << std::endl;
+        }
+      }
+
       // update mode machine
       if (mode_machine_ != low_state.mode_machine()) {
         if (mode_machine_ == 0) std::cout << "G1 type: " << unsigned(low_state.mode_machine()) << std::endl;
@@ -2498,6 +2548,13 @@ class G1Deploy {
      * Also publishes Dex3 hand commands at the same cadence.
      */
     void LowCommandWriter() {
+      if (ParkForSync(kParkWriter)) { return; }
+      WriteLowCommand(0, false);
+    }
+
+    /// The command writer's body. `stamped` (lock-step) writes the simulator's
+    /// step index and the magic into reserve[0..1] of the body and hand commands.
+    void WriteLowCommand(uint32_t stamp, bool stamped) {
       LowCmd_ dds_low_command;
       dds_low_command.mode_pr() = static_cast<uint8_t>(mode_pr_);
       dds_low_command.mode_machine() = mode_machine_;
@@ -2513,12 +2570,117 @@ class G1Deploy {
           dds_low_command.motor_cmd().at(i).kd() = mc->kd.at(i);
         }
 
+        if (stamped) {
+          dds_low_command.reserve()[0] = stamp;
+          dds_low_command.reserve()[1] = aora_sim_clock::kMagic;
+        }
         dds_low_command.crc() = Crc32Core((uint32_t*)&dds_low_command, (sizeof(dds_low_command) >> 2) - 1);
         lowcmd_publisher_->Write(dds_low_command);
       }
 
       // Publish Dex3 hand commands at the same publish cadence
-      dex3_hands_.writeOnce();
+      dex3_hands_.writeOnce(stamp, stamped);
+    }
+
+    /// Wall-clock thread bodies call this first: while lock-step is requested they
+    /// stand down (and say so), and the sync thread does their work instead.
+    bool ParkForSync(int bit) {
+      if (tls_sync_thread_) { return false; }
+      if (sync_requested_.load()) {
+        parked_.fetch_or(bit);
+        return true;
+      }
+      parked_.fetch_and(~bit);
+      return false;
+    }
+
+    /// Wait (briefly, wall time) for the step's companion messages: the torso IMU and
+    /// both Dex3 hand states stamped with the same tick as the LowState.
+    bool WaitForCompanions(uint32_t tick) {
+      const int16_t want_imu = static_cast<int16_t>(tick & 0x7fff);
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+      while (true) {
+        auto imu = imu_torso_buffer_.GetDataWithTime().data;
+        auto lh = dex3_hands_.getState(true);
+        auto rh = dex3_hands_.getState(false);
+        const bool ok = imu && imu->temperature() == want_imu &&
+                        (!lh || lh->reserve()[0] == tick) && (!rh || rh->reserve()[0] == tick);
+        if (ok) { return true; }
+        if (std::chrono::steady_clock::now() > deadline) {
+          if (sync_companion_misses_++ % 100 == 0) {
+            std::cerr << "[LOCKSTEP] companion messages for tick " << tick
+                      << " did not arrive within 2 s (miss #" << sync_companion_misses_ << ")" << std::endl;
+          }
+          return false;
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(20));
+      }
+    }
+
+    /// The lock-step driver: one simulator step per LowState, the wall-clock threads'
+    /// work in a fixed order, then an answer stamped with the step.
+    void SyncLoop() {
+      tls_sync_thread_ = true;
+      bool active = false;
+      uint64_t steps = 0;
+      const int park_all = kParkInput | kParkControl | kParkWriter | (planner_ ? kParkPlanner : 0);
+      while (!operator_state.stop) {
+        LowState_ ls;
+        {
+          std::unique_lock<std::mutex> lk(sync_mu_);
+          sync_cv_.wait_for(lk, std::chrono::milliseconds(50),
+                            [&] { return sync_pending_ || (active && !sync_requested_.load()); });
+          if (!sync_requested_.load()) {
+            if (active) {
+              aora_sim_clock::active().store(false);
+              active = false;
+              std::cout << "[LOCKSTEP] off after " << steps << " steps (companion misses "
+                        << sync_companion_misses_ << ", command-seq misses " << sync_seq_misses_ << ")" << std::endl;
+            }
+            sync_pending_ = false;
+            continue;
+          }
+          if (!sync_pending_) { continue; }
+          ls = sync_lowstate_;
+          sync_pending_ = false;
+        }
+        if (!active) {
+          const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+          while ((parked_.load() & park_all) != park_all && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+          }
+          if ((parked_.load() & park_all) != park_all) {
+            std::cerr << "[LOCKSTEP] wall-clock threads did not stand down (parked=" << parked_.load()
+                      << "); refusing lock-step" << std::endl;
+            sync_requested_.store(false);
+            continue;
+          }
+          aora_sim_clock::base_ns().store(std::chrono::steady_clock::now().time_since_epoch().count());
+          aora_sim_clock::elapsed_ns().store(0);
+          aora_sim_clock::active().store(true);
+          active = true;
+          steps = 0;
+          std::cout << "[LOCKSTEP] on at tick " << ls.tick() << std::endl;
+        }
+        const uint32_t tick = ls.tick();
+        const uint32_t need_seq = ls.reserve()[0];
+        const double dt = ls.reserve()[2] > 0 ? ls.reserve()[2] * 1e-6 : 0.005;
+        auto stride = [dt](double period) {
+          const long n = std::lround(period / dt);
+          return static_cast<uint64_t>(n < 1 ? 1 : n);
+        };
+        WaitForCompanions(tick);
+        aora_sim_clock::elapsed_ns().store(static_cast<int64_t>(std::llround(steps * dt * 1e9)));
+        if (steps % stride(input_dt_) == 0) {
+          if (!input_interface_->WaitForCommandSeq(need_seq, 5.0)) { ++sync_seq_misses_; }
+          Input();
+        }
+        if (planner_ && steps % stride(planner_dt_) == 0) { Planner(); }
+        if (steps % stride(control_dt_) == 0) { Control(); }
+        WriteLowCommand(tick, true);
+        ++steps;
+      }
+      aora_sim_clock::active().store(false);
     }
 
     /// Gracefully stop all threads and send a damping-only command.
@@ -3045,6 +3207,7 @@ class G1Deploy {
      */
     void Input() {
       if (operator_state.stop) { return; }
+      if (ParkForSync(kParkInput)) { return; }
       
       // Update input interface (poll for new data)
       input_interface_->update();
@@ -3193,6 +3356,7 @@ class G1Deploy {
      */
     void Planner() {
       if (operator_state.stop) { return; }
+      if (ParkForSync(kParkPlanner)) { return; }
       auto low_state_data = low_state_buffer_.GetDataWithTime();
       const std::shared_ptr<const LowState_> ls = low_state_data.data;
       
@@ -3432,6 +3596,7 @@ class G1Deploy {
      */
     void Control() {
       if (operator_state.stop) { return; }
+      if (ParkForSync(kParkControl)) { return; }
 
       switch (program_state_) {
         case ProgramState::INIT:
@@ -3641,6 +3806,8 @@ class G1Deploy {
       }
     }
 };
+
+thread_local bool G1Deploy::tls_sync_thread_ = false;
 
 /**
  * @brief Entry point: parse CLI arguments and run the G1 deployment application.

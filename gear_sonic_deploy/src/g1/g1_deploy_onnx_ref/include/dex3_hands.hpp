@@ -41,6 +41,7 @@
 #include <iostream>
 
 #include <unitree/idl/hg/HandCmd_.hpp>
+#include "aora_sim_clock.hpp"
 #include <unitree/idl/hg/HandState_.hpp>
 #include <unitree/robot/channel/channel_factory.hpp>
 #include <unitree/robot/channel/channel_publisher.hpp>
@@ -113,7 +114,10 @@ public:
     double GetMaxCloseRatio() const { return max_close_ratio_; }
 
     // Perform one publish tick; call this at your own cadence from the main class/thread.
-    void writeOnce()
+    /// `stamp`/`stamped`: lock-step mode (aora_sim_clock.hpp) writes the simulator's
+    /// step index and the magic into reserve[0..1] so the simulator can tell which
+    /// step this command answers.
+    void writeOnce(uint32_t stamp = 0, bool stamped = false)
     {
         constexpr double MAX_DELTA_Q = 0.25;
         // Use runtime adjustable max_close_ratio_ instead of constexpr
@@ -152,6 +156,10 @@ public:
                     }
                 }
                 
+                if (stamped) {
+                    smoothedCmd.reserve()[0] = stamp;
+                    smoothedCmd.reserve()[1] = aora_sim_clock::kMagic;
+                }
                 left_.publisher->Write(smoothedCmd);
             }
         }
@@ -190,6 +198,10 @@ public:
                     }
                 }
                 
+                if (stamped) {
+                    smoothedCmd.reserve()[0] = stamp;
+                    smoothedCmd.reserve()[1] = aora_sim_clock::kMagic;
+                }
                 right_.publisher->Write(smoothedCmd);
             }
         }
