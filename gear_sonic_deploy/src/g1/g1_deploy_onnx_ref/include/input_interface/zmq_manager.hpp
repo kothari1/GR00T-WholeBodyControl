@@ -273,6 +273,13 @@ class ZMQManager : public InputInterface {
             // A mode switch is a safety reset: whatever 3-point pose the planner
             // last applied must not survive into the other mode, or back (BUG-125).
             ResetVr3Point();
+            // ...and nor may the edge memory. handlePlannerInput (where the edge is
+            // detected and the encoder switched) does not run in STREAMED mode, so a
+            // stale `true` here hid the enable edge on the way back: the state machine
+            // reported "tracking" while the encoder stayed in mode 0 for the rest of
+            // the session (AORA BUG-138). The return path re-initialises the planner
+            // motion in encoder mode 0, which is what `false` means.
+            last_has_vr_3point_control_ = false;
 
             // Trigger safety reset on mode switch
             TriggerSafetyReset();
