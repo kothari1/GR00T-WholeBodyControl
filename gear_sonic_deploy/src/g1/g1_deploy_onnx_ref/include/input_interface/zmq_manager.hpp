@@ -7,8 +7,8 @@
  *
  *   Topic      | Purpose
  *   -----------|--------
- *   command    | High-level control (start / stop / mode switch).
- *              | Wire format: `{ start: bool, stop: bool, planner: bool, delta_heading?: f32 }`
+ *   command    | High-level control (start / stop / mode switch / operator rearm).
+ *              | Wire format: `{ start: bool, stop: bool, planner: bool, rearm?: bool, ready?: bool }`
  *   planner    | Per-frame locomotion commands (mode, movement, facing, speed, height,
  *              | optional upper-body / hand / VR data).  Active in PLANNER mode.
  *   pose       | Streamed motion frames (joint_pos, joint_vel, body_quat, …).
@@ -23,29 +23,52 @@
  * On each mode switch, safety resets are triggered and the planner buffer is
  * cleared to prevent stale commands from leaking across modes.
  *
- * ## Planner Timeout
+ * ## Planner Timeout: hold until a human rearms (AORA D-98)
  *
- * If no planner message arrives within 1 second (PLANNER_TIMEOUT), the manager
- * automatically resets the locomotion to IDLE and clears upper-body / hand-joint
- * control flags. If VR 3-point control was on, the applied wrist/head pose ramps
- * to the deploy defaults over VR_RAMP_SECONDS and then the encoder drops to
- * mode 0, where the arms follow the planner motion as after any mode-0 timeout
- * (BUG-125: before this the last VR pose was held indefinitely in mode 1).
+ * If no planner message arrives within 1 second (PLANNER_TIMEOUT) after the
+ * stream has started, the manager enters an explicit STALLED state: locomotion
+ * goes to IDLE on the current heading, and the arms (3-point pose, encoder mode
+ * unchanged) and both hands hold the pose last APPLIED. Nothing ramps anywhere
+ * and nothing jumps (BUG-137: the old ramp went to the deploy defaults, ~20 cm
+ * below a table top; BUG-126: the hands stepped to the default in one tick).
+ * While STALLED every planner message is consumed and ignored, so a publisher
+ * that comes back -- or a new one -- cannot move the robot by itself.
+ *
+ * Only an operator leaves STALLED: the deploy key `u`, or a `command` frame
+ * with `rearm: true` (sent only by an operator tool, never by a publisher's
+ * normal stream). A rearm is refused unless a planner frame arrived within
+ * REARM_STREAM_FRESH, so it cannot re-trip the watchdog on the next tick. After a
+ * rearm nothing moves until the publisher's command moves: the first command is
+ * latched as "here", and only a change from it starts a move, which ramps from
+ * the held pose (arms: VR_RAMP_SECONDS smoothstep; hands: the same in joint
+ * space); the heading is re-anchored so the first facing after a rearm means the
+ * held heading (BUG-136: a restarted publisher re-commanded the start yaw and its
+ * default grip and dropped a held cup). `O` stays the stop, at any time.
+ *
+ * The ready pose (kReadyVrPosition: wrists above the waist, elbows ~90 deg,
+ * pointing forward -- frame 0 of every AORA demonstration) is the only home
+ * target: the key `y` / `ready: true` ramps there over READY_RAMP_SECONDS while
+ * STALLED (it stays STALLED); a planner message without `vr_position` ramps
+ * there and holds it in encoder mode 1; a switch to STREAMED_MOTION ramps there
+ * before it switches. The deploy defaults are only ever the start of a ramp-in
+ * from encoder mode 0, because that is where mode 0 holds the arms.
  *
  * ## VR 3-point (encoder mode 1)
  *
  * A planner message carrying `vr_position[9]` (and optionally
  * `vr_orientation[12]`, `vr_compliance[3]`) asks for 3-point control. The
- * callback only records it; the input thread applies it (UpdateVr3Point), ramping
- * in from the defaults and ramping out on timeout or on a message without
- * `vr_position`. Between ramps the encoder receives the message's values
- * unmodified. Stop, emergency stop and mode switches drop it at once.
+ * callback only records it; the input thread applies it (UpdateVr3Point). From
+ * encoder mode 0 it ramps in from the defaults; between ramps the encoder
+ * receives the message's values unmodified. Stop, emergency stop and a switch
+ * back to PLANNER drop it at once.
  *
  * ## Keyboard Shortcuts (via stdin)
  *
  *   Key  | Action
  *   -----|-------
  *   O/o  | Emergency stop
+ *   u/U  | Rearm after a planner timeout (D-98); refused without a live stream
+ *   y/Y  | While stalled: move the arms to the ready pose (stays stalled)
  *   g/G, h/H | Left-hand compliance ±0.1
  *   b/B, v/V | Right-hand compliance ±0.1
  *   x/X, c/C | Hand max-close ratio ±0.1
@@ -90,7 +113,9 @@ class ZMQManager : public InputInterface {
 
     /// The deploy's VR 3-point defaults (`InputInterface::GetVR3PointPosition`
     /// returns these whenever 3-point control is off). The callback fills an
-    /// omitted `vr_orientation` with them, and the BUG-125 ramp-out ends on them.
+    /// omitted `vr_orientation` with them, and a ramp-in from encoder mode 0 starts
+    /// on them, because they are close to where mode 0 holds the arms. Never a
+    /// target: they put the wrists ~20 cm below a table top (AORA BUG-137).
     static constexpr std::array<double, 9> kDefaultVrPosition = {
         0.0903,  0.1615, -0.2411,   // left wrist xyz
         0.1280, -0.1522, -0.2461,   // right wrist xyz
@@ -100,14 +125,46 @@ class ZMQManager : public InputInterface {
         0.7320, -0.2639,  0.5395,  0.3217,   // right quat (w,x,y,z)
         0.9991,  0.011,   0.0402, -0.0002};  // head quat (w,x,y,z)
 
-    /// BUG-125: 3-point control never starts or stops with a step. Entering
-    /// blends from the deploy defaults to the commanded pose, and leaving
-    /// (planner timeout, or a planner message without `vr_position`) blends from
-    /// the last applied pose to the defaults before the encoder drops to mode 0.
-    /// Wall-clock seconds, so independent of the input-thread rate.
-    static constexpr double VR_RAMP_SECONDS = 2.0;
+    /// The ready pose (AORA D-98), the only home target: the 3-point form of
+    /// frame 0 of every AORA demonstration -- wrists at (0.15, +-0.20, 0.12) m in
+    /// the pelvis frame, identity rotation (fingers forward, palms in), head at the
+    /// identity -- plus the ROS route's offsets (0.18, -+0.025, 0) / (0, 0, 0.35).
+    /// Elbows ~84 deg, the 3-point points 12 cm above the pelvis origin (18 cm
+    /// above the `red_cup_to_tray_pick` table top when standing). NVIDIA's
+    /// LATENT_START_POSE decodes to within 4-5 cm and 9-13 deg of it. Derived by
+    /// AORA_v2 `ops/bench/ready_pose.py`; same numbers as
+    /// `aora2.runtime.vr3point_route.READY_VR_POSITION`.
+    static constexpr std::array<double, 9> kReadyVrPosition = {
+        0.33,  0.175, 0.12,   // left point xyz
+        0.33, -0.175, 0.12,   // right point xyz
+        0.0,   0.0,   0.35};  // head xyz
+    static constexpr std::array<double, 12> kReadyVrOrientation = {
+        1.0, 0.0, 0.0, 0.0,   // left quat (w,x,y,z)
+        1.0, 0.0, 0.0, 0.0,   // right quat (w,x,y,z)
+        1.0, 0.0, 0.0, 0.0};  // head quat (w,x,y,z)
 
-    enum class VrState { OFF, RAMP_IN, ACTIVE, RAMP_OUT };
+    /// Every arm move that is not a live command ramps over this many wall-clock
+    /// seconds on a smoothstep (BUG-125): entering 3-point control, the move after
+    /// a rearm, a VR-less message's ramp to the ready pose, the hands after a rearm.
+    static constexpr double VR_RAMP_SECONDS = 2.0;
+    /// The operator's "go to ready" from wherever the arms are held, which can be
+    /// 30-40 cm away (peak 3-point speed 1.5 * d / T, ~0.2 m/s for 40 cm).
+    static constexpr double READY_RAMP_SECONDS = 3.0;
+    /// A rearm needs a planner frame at most this old, or the watchdog would trip
+    /// again on the next tick (D-98).
+    static constexpr std::chrono::milliseconds REARM_STREAM_FRESH{250};
+    /// After a rearm, a command "moves" once it leaves the first post-rearm command
+    /// by more than these (3-point position per point, orientation per point, any
+    /// hand joint). Below them the held pose stays held.
+    static constexpr double LATCH_POSITION_M = 0.002;
+    static constexpr double LATCH_ANGLE_RAD = 0.0175;  // 1 deg
+    static constexpr double LATCH_HAND_RAD = 0.05;
+
+    /// OFF: encoder mode 0. RAMP_IN: blending to the live command. ACTIVE: the
+    /// live command, unmodified. RAMP_HOME: blending to the ready pose. HOLD: a
+    /// fixed applied pose in mode 1 (stalled, at the ready pose, or latched after
+    /// a rearm until the command moves).
+    enum class VrState { OFF, RAMP_IN, ACTIVE, RAMP_HOME, HOLD };
 
     enum class ManagedMode {
       PLANNER = 0,         // Planner-only mode (self-managed planner topic)
@@ -180,7 +237,8 @@ class ZMQManager : public InputInterface {
       std::cout << "[ZMQManager] Initialized (default: PLANNER mode)" << std::endl;
       std::cout << "  - Host: " << zmq_host_ << ":" << zmq_port_ << std::endl;
       std::cout << "  - Command topic: '" << command_topic_ << "' (start/stop/mode)" << std::endl;
-      std::cout << "    Format: { start: bool, stop: bool, planner: bool }" << std::endl;
+      std::cout << "    Format: { start: bool, stop: bool, planner: bool, rearm?: bool, ready?: bool }" << std::endl;
+      std::cout << "  - D-98: a planner timeout STALLS (holds pose); rearm with key 'u' or command rearm" << std::endl;
       std::cout << "  - Planner topic: '" << planner_topic_ << "' (movement)" << std::endl;
       std::cout << "  - Pose topic: '" << pose_topic_ << "' (streamed motion)" << std::endl;
     }
@@ -195,6 +253,8 @@ class ZMQManager : public InputInterface {
       emergency_stop_ = false;
       start_control_ = false;
       stop_control_ = false;
+      rearm_request_ = false;
+      ready_request_ = false;
       
       // Handle stdin shortcuts
       char ch;
@@ -206,6 +266,20 @@ class ZMQManager : public InputInterface {
             emergency_stop_ = true;
             is_manager_key = true;
             std::cout << "[ZMQManager] EMERGENCY STOP (O/o)" << std::endl;
+            break;
+          // D-98 operator keys: only a person at this terminal (or the command
+          // topic's rearm/ready fields) can leave the stalled state.
+          case 'u':
+          case 'U':
+            rearm_request_ = true;
+            rearm_source_ = "key 'u'";
+            is_manager_key = true;
+            break;
+          case 'y':
+          case 'Y':
+            ready_request_ = true;
+            ready_source_ = "key 'y'";
+            is_manager_key = true;
             break;
           // Global compliance controls - work across ALL modes
           case 'g':
@@ -253,8 +327,19 @@ class ZMQManager : public InputInterface {
         }
       }
 
-      // Translate received command to control flags and handle mode switching
       bool trigger_zmq_toggle = false;
+
+      // A STREAMED_MOTION switch deferred until the arms reached the ready pose
+      // (D-98, BUG-137c) happens here, once they have.
+      if (pending_streamed_switch_ && active_mode_ == ManagedMode::PLANNER &&
+          vr_state_ == VrState::HOLD && vr_at_ready_) {
+        pending_streamed_switch_ = false;
+        std::cout << "[ZMQManager] D-98: at the ready pose, switching to STREAMED MOTION now"
+                  << std::endl;
+        SwitchManagedMode(ManagedMode::STREAMED_MOTION, trigger_zmq_toggle);
+      }
+
+      // Translate received command to control flags and handle mode switching
       {
         std::lock_guard<std::mutex> lock(command_mutex_);
         if (latest_command_.valid) {
@@ -265,62 +350,45 @@ class ZMQManager : public InputInterface {
           if (latest_command_.stop) {
             stop_control_ = true;
           }
+          if (command_rearm_) {
+            rearm_request_ = true;
+            rearm_source_ = "command rearm";
+          }
+          if (command_ready_) {
+            ready_request_ = true;
+            ready_source_ = "command ready";
+          }
+          command_rearm_ = false;
+          command_ready_ = false;
 
           // Handle mode switching
           ManagedMode new_mode = latest_command_.planner ? ManagedMode::PLANNER : ManagedMode::STREAMED_MOTION;
-          
+
+          if (new_mode == ManagedMode::PLANNER && pending_streamed_switch_) {
+            pending_streamed_switch_ = false;
+            std::cout << "[ZMQManager] D-98: STREAMED switch cancelled (planner=true)" << std::endl;
+          }
           if (new_mode != active_mode_) {
-            // A mode switch is a safety reset: whatever 3-point pose the planner
-            // last applied must not survive into the other mode, or back (BUG-125).
-            ResetVr3Point();
-            // ...and nor may the edge memory. handlePlannerInput (where the edge is
-            // detected and the encoder switched) does not run in STREAMED mode, so a
-            // stale `true` here hid the enable edge on the way back: the state machine
-            // reported "tracking" while the encoder stayed in mode 0 for the rest of
-            // the session (AORA BUG-138). The return path re-initialises the planner
-            // motion in encoder mode 0, which is what `false` means.
-            last_has_vr_3point_control_ = false;
-
-            // Trigger safety reset on mode switch
-            TriggerSafetyReset();
-            if (pose_interface_) {
-              pose_interface_->TriggerSafetyReset();
-            }
-
-            if (new_mode == ManagedMode::PLANNER) {
-              std::cout << "[ZMQManager] Switched to: PLANNER mode (safety reset)" << std::endl;
-              std::lock_guard<std::mutex> planner_lock(planner_mutex_);
-              if (latest_planner_message_.valid) {
-                constexpr auto PLANNER_MESSAGE_TIMEOUT = std::chrono::milliseconds(100);
-                auto time_since_last_planner = std::chrono::steady_clock::now() - latest_planner_message_.timestamp;
-                if (time_since_last_planner < PLANNER_MESSAGE_TIMEOUT) {
-                  // Valid planner message within timeout - use it
-                  // Update upper body control state based on this message
-                  has_upper_body_control_ = latest_planner_message_.upper_body_position.has_value();
-
-                  // Update hand joints control state based on this message
-                  has_hand_joints_ = latest_planner_message_.left_hand_joints.has_value() || 
-                                     latest_planner_message_.right_hand_joints.has_value();
-                }
+            if (new_mode == ManagedMode::STREAMED_MOTION && stalled_) {
+              // Leaving STALLED takes a rearm; a mode switch is not one.
+              std::cout << "[ZMQManager] D-98: STREAMED switch refused while stalled "
+                           "(rearm with 'u' first, or stop)" << std::endl;
+            } else if (new_mode == ManagedMode::STREAMED_MOTION &&
+                       vr_state_ != VrState::OFF && !(vr_state_ == VrState::HOLD && vr_at_ready_)) {
+              // The streamed motion takes the arms over at once, so hand them over
+              // from the ready pose rather than from wherever the planner left them
+              // (BUG-137c: a 7 cm step into the table from a reach pose).
+              if (!pending_streamed_switch_) {
+                pending_streamed_switch_ = true;
+                std::cout << "[ZMQManager] D-98: STREAMED switch deferred; ramping the arms "
+                             "to the ready pose first" << std::endl;
               }
-            } else if (new_mode == ManagedMode::STREAMED_MOTION) {
-              std::cout << "[ZMQManager] Switched to: STREAMED MOTION mode (safety reset)" << std::endl;
-              trigger_zmq_toggle = true;
-
-              // Clear planner buffer when switching away from planner mode
-              {
-                std::lock_guard<std::mutex> lock(planner_mutex_);
-                latest_planner_message_.valid = false;
-                latest_planner_message_.timestamp = {};
-                is_planner_ready_ = false;
-                switch_from_teleop_to_planner_ = true;
-              }
-              std::cout << "[ZMQManager] Cleared planner buffer" << std::endl;
+            } else {
+              SwitchManagedMode(new_mode, trigger_zmq_toggle);
             }
           }
 
           // Clear valid flag - next callback will start fresh accumulation
-          active_mode_ = new_mode;
           latest_command_.valid = false;
         }
       }
@@ -334,6 +402,54 @@ class ZMQManager : public InputInterface {
           std::cout << "[ZMQManager] ZMQ streaming enabled" << std::endl;
         }
       }
+    }
+
+    /// Perform a ManagedMode switch (a safety reset in both directions).
+    void SwitchManagedMode(ManagedMode new_mode, bool& trigger_zmq_toggle) {
+      // A mode switch is a safety reset: whatever 3-point pose the planner
+      // last applied must not survive into the other mode, or back (BUG-125).
+      ResetVr3Point();
+      // ...and nor may the edge memory. handlePlannerInput (where the edge is
+      // detected and the encoder switched) does not run in STREAMED mode, so a
+      // stale `true` here hid the enable edge on the way back: the state machine
+      // reported "tracking" while the encoder stayed in mode 0 for the rest of
+      // the session (AORA BUG-138). The return path re-initialises the planner
+      // motion in encoder mode 0, which is what `false` means.
+      last_has_vr_3point_control_ = false;
+
+      // Trigger safety reset on mode switch
+      TriggerSafetyReset();
+      if (pose_interface_) {
+        pose_interface_->TriggerSafetyReset();
+      }
+
+      if (new_mode == ManagedMode::PLANNER) {
+        std::cout << "[ZMQManager] Switched to: PLANNER mode (safety reset)" << std::endl;
+        std::lock_guard<std::mutex> planner_lock(planner_mutex_);
+        if (latest_planner_message_.valid) {
+          constexpr auto PLANNER_MESSAGE_TIMEOUT = std::chrono::milliseconds(100);
+          auto time_since_last_planner = std::chrono::steady_clock::now() - latest_planner_message_.timestamp;
+          if (time_since_last_planner < PLANNER_MESSAGE_TIMEOUT) {
+            // Valid planner message within timeout - use it
+            // Update upper body control state based on this message
+            has_upper_body_control_ = latest_planner_message_.upper_body_position.has_value();
+          }
+        }
+      } else {
+        std::cout << "[ZMQManager] Switched to: STREAMED MOTION mode (safety reset)" << std::endl;
+        trigger_zmq_toggle = true;
+
+        // Clear planner buffer when switching away from planner mode
+        {
+          std::lock_guard<std::mutex> lock(planner_mutex_);
+          latest_planner_message_.valid = false;
+          latest_planner_message_.timestamp = {};
+          is_planner_ready_ = false;
+          switch_from_teleop_to_planner_ = true;
+        }
+        std::cout << "[ZMQManager] Cleared planner buffer" << std::endl;
+      }
+      active_mode_ = new_mode;
     }
 
     void handle_input(MotionDataReader& motion_reader,
@@ -369,9 +485,10 @@ class ZMQManager : public InputInterface {
         has_upper_body_control_ = false;
         
         // Clear hand joints control state
-        has_hand_joints_ = false;
+        ResetHands();
 
-        // Clear VR 3-point state (BUG-125): control is ending, so no ramp
+        // Clear VR 3-point state (BUG-125) and any stall (D-98): control is
+        // ending, so no ramp and nothing left to rearm
         ResetVr3Point();
         
         return;
@@ -395,9 +512,10 @@ class ZMQManager : public InputInterface {
         has_upper_body_control_ = false;
         
         // Clear hand joints control state
-        has_hand_joints_ = false;
+        ResetHands();
 
-        // Clear VR 3-point state (BUG-125): control is ending, so no ramp
+        // Clear VR 3-point state (BUG-125) and any stall (D-98): control is
+        // ending, so no ramp and nothing left to rearm
         ResetVr3Point();
       }
 
@@ -574,6 +692,7 @@ class ZMQManager : public InputInterface {
       // Handle start control
       if (start_control_ && !operator_state.start) {
         operator_state.start = true;
+        facing_offset_yaw_ = 0.0;  // the heading is re-initialised below
         {
           std::lock_guard<std::mutex> lock(current_motion_mutex);
           operator_state.play = false;
@@ -625,6 +744,17 @@ class ZMQManager : public InputInterface {
       // Apply planner commands if planner is ready
       if (planner_state.enabled && planner_state.initialized) {
         std::lock_guard<std::mutex> lock(planner_mutex_);
+        const auto now = std::chrono::steady_clock::now();
+
+        // Operator actions (D-98): rearm and go-to-ready, from the deploy keys or
+        // the command topic. Handled first so a rearm and a frame in the same
+        // tick are ordered the obvious way.
+        if (rearm_request_) {
+          HandleRearm(now);
+        }
+        if (ready_request_) {
+          HandleReadyRequest(now);
+        }
 
         // What this tick asks of 3-point control; applied after the branch below.
         const std::array<double, 9>* vr_target_position = nullptr;
@@ -633,19 +763,32 @@ class ZMQManager : public InputInterface {
         
         // Check for planner timeout (1 second)
         constexpr auto PLANNER_TIMEOUT = std::chrono::milliseconds(1000);
-        auto time_since_last_planner = std::chrono::steady_clock::now() - latest_planner_message_.timestamp;
+        auto time_since_last_planner = now - latest_planner_message_.timestamp;
         
-        if (latest_planner_message_.valid) {
+        if (stalled_) {
+          // D-98: holding for an operator. Frames are consumed and ignored -- a
+          // publisher that resumes, or a new one, must not move anything -- but
+          // their receive time is kept: HandleRearm needs a live stream.
+          latest_planner_message_.valid = false;
+
+        } else if (latest_planner_message_.valid) {
+          planner_stream_seen_ = true;
           // Valid planner message within timeout - use it
           // Update upper body control state based on this message
           has_upper_body_control_ = latest_planner_message_.upper_body_position.has_value();
 
-          // Update hand joints control state based on this message
-          has_hand_joints_ = latest_planner_message_.left_hand_joints.has_value() || 
-                             latest_planner_message_.right_hand_joints.has_value();
+          // Hands: applied here, on the input thread (D-98), so a stall can hold
+          // them and a rearm can latch and ramp them. A message without a hand
+          // leaves that hand where it is.
+          if (latest_planner_message_.left_hand_joints.has_value()) {
+            ApplyHandCommand(left_hand_ch_, *latest_planner_message_.left_hand_joints, now, "left");
+          }
+          if (latest_planner_message_.right_hand_joints.has_value()) {
+            ApplyHandCommand(right_hand_ch_, *latest_planner_message_.right_hand_joints, now, "right");
+          }
 
           // A message with vr_position asks for 3-point control; one without
-          // asks to leave it (through the ramp, never a step).
+          // asks to leave it (through the ramp to the ready pose, never a step).
           if (latest_planner_message_.vr_position.has_value()) {
             vr_target_position = &latest_planner_message_.vr_position.value();
             vr_target_orientation = &latest_planner_message_.vr_orientation;
@@ -653,10 +796,28 @@ class ZMQManager : public InputInterface {
             vr_release = true;
           }
 
+          std::array<double, 3> movement = latest_planner_message_.movement;
+          std::array<double, 3> facing = latest_planner_message_.facing;
+          if (facing_reanchor_pending_) {
+            // The first facing after a rearm means "the heading the robot holds"
+            // (BUG-136): a restarted publisher starts from (1,0,0), the start yaw.
+            const auto held = movement_state_buffer.GetDataWithTime().data->facing_direction;
+            double d = std::atan2(held[1], held[0]) - std::atan2(facing[1], facing[0]);
+            facing_offset_yaw_ = std::atan2(std::sin(d), std::cos(d));
+            facing_reanchor_pending_ = false;
+            std::cout << "[ZMQManager] D-98: heading re-anchored, publisher facing + "
+                      << facing_offset_yaw_ * 180.0 / M_PI << " deg = held heading" << std::endl;
+          }
+          if (facing_offset_yaw_ != 0.0) {
+            // Only after a rearm; a live stream passes through bit for bit.
+            movement = RotateYaw(movement, facing_offset_yaw_);
+            facing = RotateYaw(facing, facing_offset_yaw_);
+          }
+
           MovementState mode_state(
             latest_planner_message_.mode,
-            latest_planner_message_.movement,
-            latest_planner_message_.facing,
+            movement,
+            facing,
             latest_planner_message_.speed,
             latest_planner_message_.height
           );
@@ -682,17 +843,9 @@ class ZMQManager : public InputInterface {
           // Clear planner buffer to avoid using stale data
           latest_planner_message_.valid = false;
 
-        } else if (!latest_planner_message_.valid && time_since_last_planner >= PLANNER_TIMEOUT) {
-          // Planner timeout - reset to IDLE and clear buffer
+        } else if (time_since_last_planner >= PLANNER_TIMEOUT && planner_stream_seen_) {
+          // Planner timeout after the stream had started: STALLED (D-98).
           has_upper_body_control_ = false;
-
-          has_hand_joints_ = false;
-
-          // BUG-125: the stalled publisher's last wrist pose must not persist.
-          // Ramp it out to the deploy defaults; UpdateVr3Point then drops the
-          // encoder to mode 0, where the arms follow the planner motion --
-          // exactly where a mode-0 timeout leaves them.
-          vr_release = true;
 
           auto current_facing = movement_state_buffer.GetDataWithTime().data->facing_direction;
           MovementState idle_state(
@@ -704,20 +857,22 @@ class ZMQManager : public InputInterface {
           );
           movement_state_buffer.SetData(idle_state);
           
-          if (latest_planner_message_.timestamp != std::chrono::steady_clock::time_point{}) {
-            std::cout << "[ZMQManager] Planner timeout (" 
-                      << std::chrono::duration_cast<std::chrono::milliseconds>(time_since_last_planner).count()
-                      << "ms) - reset to IDLE and cleared buffer" << std::endl;
-
-            // Clear planner buffer to avoid using stale data
-            latest_planner_message_.valid = false;
-            latest_planner_message_.timestamp = {};
-          }
-          
+          std::cout << "[ZMQManager] Planner timeout ("
+                    << std::chrono::duration_cast<std::chrono::milliseconds>(time_since_last_planner).count()
+                    << "ms) - reset to IDLE and cleared buffer" << std::endl;
+          EnterStall();
+          latest_planner_message_.valid = false;
+          latest_planner_message_.timestamp = {};
         }
 
-        UpdateVr3Point(std::chrono::steady_clock::now(), vr_target_position,
-                       vr_target_orientation, vr_release);
+        if (pending_streamed_switch_) {
+          // Deferred STREAMED switch: live targets no longer apply; go home first.
+          vr_target_position = nullptr;
+          vr_target_orientation = nullptr;
+          vr_release = true;
+        }
+        UpdateVr3Point(now, vr_target_position, vr_target_orientation, vr_release);
+        TickHands(now);
       }
 
       if (has_vr_3point_control_ && !last_has_vr_3point_control_) {
@@ -737,46 +892,240 @@ class ZMQManager : public InputInterface {
       last_has_vr_3point_control_ = has_vr_3point_control_;
     }
 
+    // ------------------------------------------------------------------
+    // D-98: stall, rearm, ready pose. Input thread only.
+    // ------------------------------------------------------------------
+
+    /// Planner timeout: hold the applied arm pose, the hands and the heading.
+    void EnterStall() {
+      stalled_ = true;
+      if (vr_state_ != VrState::OFF) {
+        // Freeze whatever was applied last, mid-ramp or not (vr_at_ready_ stays
+        // true only if it was already holding the ready pose). The encoder mode
+        // is untouched, so there is no edge and no step.
+        vr_state_ = VrState::HOLD;
+      }
+      for (auto* h : {&left_hand_ch_, &right_hand_ch_}) {
+        h->ramping = false;  // freeze mid-ramp too: applied stays as last written
+        h->await_change = false;
+      }
+      vr_await_change_ = false;
+      facing_reanchor_pending_ = false;
+      if (pending_streamed_switch_) {
+        pending_streamed_switch_ = false;
+        std::cout << "[ZMQManager] D-98: deferred STREAMED switch cancelled by the stall" << std::endl;
+      }
+      std::cout << "[ZMQManager] D-98: STALLED - holding the last applied arm pose ("
+                << (vr_state_ == VrState::OFF ? "encoder mode 0" : "3-point, encoder mode 1")
+                << "), hands and heading. Nothing moves until an operator rearms "
+                   "(deploy key 'u' or command rearm) with a live planner stream; "
+                   "'y' moves to the ready pose; 'O' stops." << std::endl;
+    }
+
+    void HandleRearm(std::chrono::steady_clock::time_point now) {
+      if (!stalled_) {
+        std::cout << "[ZMQManager] D-98: rearm (" << rearm_source_ << ") ignored: not stalled"
+                  << std::endl;
+        return;
+      }
+      if (vr_state_ == VrState::RAMP_HOME) {
+        std::cout << "[ZMQManager] D-98: rearm (" << rearm_source_
+                  << ") refused: the ramp to the ready pose is still running" << std::endl;
+        return;
+      }
+      const auto stamp = latest_planner_message_.timestamp;
+      if (stamp == std::chrono::steady_clock::time_point{} || now - stamp > REARM_STREAM_FRESH) {
+        std::cout << "[ZMQManager] D-98: rearm (" << rearm_source_
+                  << ") refused: no live planner stream (need a frame within "
+                  << REARM_STREAM_FRESH.count() << " ms)" << std::endl;
+        return;
+      }
+      stalled_ = false;
+      // Nothing moves until the command does; then every move ramps from the
+      // held pose. The heading is re-anchored on the first frame.
+      vr_await_change_ = true;
+      vr_latch_set_ = false;
+      for (auto* h : {&left_hand_ch_, &right_hand_ch_}) {
+        h->await_change = true;
+        h->latch_set = false;
+      }
+      facing_reanchor_pending_ = true;
+      std::cout << "[ZMQManager] D-98: REARMED by operator (" << rearm_source_
+                << ") - holding until the publisher's command moves; every move ramps from "
+                   "the held pose" << std::endl;
+    }
+
+    void HandleReadyRequest(std::chrono::steady_clock::time_point now) {
+      if (!stalled_) {
+        std::cout << "[ZMQManager] D-98: go-to-ready (" << ready_source_
+                  << ") refused: only while stalled" << std::endl;
+        return;
+      }
+      if (vr_state_ == VrState::HOLD && vr_at_ready_) {
+        std::cout << "[ZMQManager] D-98: already at the ready pose" << std::endl;
+        return;
+      }
+      BeginVrRamp(VrState::RAMP_HOME, now, READY_RAMP_SECONDS);
+      std::cout << "[ZMQManager] D-98: moving the arms to the ready pose over "
+                << READY_RAMP_SECONDS << " s (" << ready_source_ << "); still stalled, "
+                << "hands held" << std::endl;
+    }
+
+    static std::array<double, 3> RotateYaw(const std::array<double, 3>& v, double yaw) {
+      const double c = std::cos(yaw), s = std::sin(yaw);
+      return {c * v[0] - s * v[1], s * v[0] + c * v[1], v[2]};
+    }
+
+    /// True once (pos, orn) has left the latched reference by more than the
+    /// latch tolerances on any of the three points.
+    bool VrMovedFromLatch(const std::array<double, 9>& pos, const std::array<double, 12>& orn) const {
+      for (size_t k = 0; k < 3; ++k) {
+        double d2 = 0.0;
+        for (size_t j = 0; j < 3; ++j) {
+          const double d = pos[3 * k + j] - vr_latch_position_[3 * k + j];
+          d2 += d * d;
+        }
+        if (std::sqrt(d2) > LATCH_POSITION_M) return true;
+        const auto a = quat_unit_d({orn[4 * k], orn[4 * k + 1], orn[4 * k + 2], orn[4 * k + 3]});
+        const auto b = quat_unit_d({vr_latch_orientation_[4 * k], vr_latch_orientation_[4 * k + 1],
+                                    vr_latch_orientation_[4 * k + 2], vr_latch_orientation_[4 * k + 3]});
+        const double dot = std::abs(a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]);
+        if (2.0 * std::acos(std::min(1.0, dot)) > LATCH_ANGLE_RAD) return true;
+      }
+      return false;
+    }
+
+    /// One hand's command path (D-98): pass-through on a live stream; after a
+    /// rearm, latch the first command and ramp from the held pose once it moves.
+    struct HandChannel {
+      bool has = false;                   ///< A command has been applied this session.
+      std::array<double, 7> applied{};    ///< What GetHandPose returns.
+      std::array<double, 7> target{};     ///< Latest command.
+      bool ramping = false;
+      std::array<double, 7> ramp_from{};
+      std::chrono::steady_clock::time_point ramp_start{};
+      bool await_change = false;          ///< After a rearm, until the command moves.
+      bool latch_set = false;
+      std::array<double, 7> latch{};
+    };
+
+    void ApplyHandCommand(HandChannel& h, const std::array<double, 7>& cmd,
+                          std::chrono::steady_clock::time_point now, const char* side) {
+      if (h.await_change) {
+        if (!h.latch_set) {
+          h.latch = cmd;
+          h.latch_set = true;
+          return;
+        }
+        double worst = 0.0;
+        for (size_t i = 0; i < 7; ++i) worst = std::max(worst, std::abs(cmd[i] - h.latch[i]));
+        if (worst <= LATCH_HAND_RAD) return;
+        h.await_change = false;
+        // From what the hand was given last (the deploy default if never commanded).
+        h.ramp_from = h.has ? h.applied : InputInterface::GetHandPose(std::string(side) == "left").second;
+        h.ramp_start = now;
+        h.ramping = true;
+        std::cout << "[ZMQManager] D-98: " << side << " hand command moved after the rearm; "
+                  << "ramping from the held pose over " << VR_RAMP_SECONDS << " s" << std::endl;
+      }
+      h.target = cmd;
+      if (!h.ramping) h.applied = cmd;
+      h.has = true;
+    }
+
+    void TickHands(std::chrono::steady_clock::time_point now) {
+      if (stalled_) return;  // held: the buffers keep the last applied command
+      for (auto* h : {&left_hand_ch_, &right_hand_ch_}) {
+        if (!h->ramping) continue;
+        const double u = std::clamp(
+            std::chrono::duration<double>(now - h->ramp_start).count() / VR_RAMP_SECONDS, 0.0, 1.0);
+        const double alpha = u * u * (3.0 - 2.0 * u);
+        for (size_t i = 0; i < 7; ++i) {
+          h->applied[i] = h->ramp_from[i] + alpha * (h->target[i] - h->ramp_from[i]);
+        }
+        if (u >= 1.0) {
+          h->ramping = false;
+          h->applied = h->target;
+        }
+      }
+      // Buffers first, flag second (as for 3-point).
+      if (left_hand_ch_.has) left_hand_joint_.SetData(left_hand_ch_.applied);
+      if (right_hand_ch_.has) right_hand_joint_.SetData(right_hand_ch_.applied);
+      has_hand_joints_ = left_hand_ch_.has || right_hand_ch_.has;
+    }
+
+    /// Stop / emergency stop: control is ending; hands go back to the defaults
+    /// the way they always have.
+    void ResetHands() {
+      left_hand_ch_ = HandChannel{};
+      right_hand_ch_ = HandChannel{};
+      has_hand_joints_ = false;
+    }
+
     /**
-     * @brief Advance the 3-point state machine one input tick (BUG-125).
+     * @brief Advance the 3-point state machine one input tick (BUG-125, D-98).
      *
      * The only writer of `has_vr_3point_control_` and of the VR 3-point buffers
      * while in PLANNER mode, and it runs on the input thread. States:
      *
-     *   OFF      -- encoder in mode 0, buffers untouched (getters return defaults).
-     *   RAMP_IN  -- blending from where the arms were told to be (the defaults, or
-     *               a ramp-out in progress) to the live commanded pose.
-     *   ACTIVE   -- the commanded pose, unmodified. This is the only state the
-     *               route-(d) equivalence test exercises, and in it the encoder
-     *               sees exactly what the planner message carried.
-     *   RAMP_OUT -- blending from the last applied pose to the defaults; at the
-     *               end 3-point control is dropped and the encoder goes to mode 0.
+     *   OFF       -- encoder in mode 0, buffers untouched (getters return defaults).
+     *   RAMP_IN   -- blending from the applied pose (the defaults if coming from
+     *                mode 0) to the live commanded pose.
+     *   ACTIVE    -- the commanded pose, unmodified. This is the only state the
+     *                route-(d) equivalence test exercises, and in it the encoder
+     *                sees exactly what the planner message carried.
+     *   RAMP_HOME -- blending from the applied pose to the ready pose; ends in HOLD.
+     *   HOLD      -- a fixed applied pose, encoder mode 1: stalled, at the ready
+     *                pose, or latched after a rearm until the command moves.
      *
      * Positions blend linearly, orientations by SLERP, both on a smoothstep of
-     * elapsed wall-clock time over VR_RAMP_SECONDS so the blend starts and ends
-     * at zero velocity.
+     * elapsed wall-clock time so a blend starts and ends at zero velocity. While
+     * stalled, only the operator's ramp to the ready pose runs.
      *
      * @param now                    Tick time (steady clock).
      * @param target_position        Commanded pose this tick, or nullptr.
      * @param target_orientation     Commanded orientations this tick (with position).
-     * @param release                True on planner timeout or a message without
-     *                               `vr_position`.
+     * @param release                True on a message without `vr_position`.
      */
     void UpdateVr3Point(std::chrono::steady_clock::time_point now,
                         const std::array<double, 9>* target_position,
                         const std::array<double, 12>* target_orientation,
                         bool release) {
-      if (target_position != nullptr) {
-        vr_target_position_ = *target_position;
-        vr_target_orientation_ = *target_orientation;
-        if (vr_state_ == VrState::OFF || vr_state_ == VrState::RAMP_OUT) {
-          BeginVrRamp(VrState::RAMP_IN, now);
-          std::cout << "[ZMQManager] VR 3-point: ramping in over " << VR_RAMP_SECONDS << " s" << std::endl;
+      if (!stalled_) {
+        if (target_position != nullptr) {
+          bool moves = true;
+          if (vr_await_change_) {
+            if (!vr_latch_set_) {
+              vr_latch_position_ = *target_position;
+              vr_latch_orientation_ = *target_orientation;
+              vr_latch_set_ = true;
+              moves = false;
+            } else if (!VrMovedFromLatch(*target_position, *target_orientation)) {
+              moves = false;
+            } else {
+              vr_await_change_ = false;
+              std::cout << "[ZMQManager] D-98: command moved after the rearm" << std::endl;
+            }
+          }
+          if (moves) {
+            vr_target_position_ = *target_position;
+            vr_target_orientation_ = *target_orientation;
+            if (vr_state_ == VrState::OFF || vr_state_ == VrState::RAMP_HOME ||
+                vr_state_ == VrState::HOLD) {
+              BeginVrRamp(VrState::RAMP_IN, now, VR_RAMP_SECONDS);
+              std::cout << "[ZMQManager] VR 3-point: ramping in over " << VR_RAMP_SECONDS << " s"
+                        << std::endl;
+            }
+          }
+        } else if (release) {
+          vr_await_change_ = false;
+          const bool home = vr_state_ == VrState::HOLD && vr_at_ready_;
+          if (vr_state_ != VrState::OFF && vr_state_ != VrState::RAMP_HOME && !home) {
+            BeginVrRamp(VrState::RAMP_HOME, now, VR_RAMP_SECONDS);
+            std::cout << "[ZMQManager] VR 3-point: released, ramping to the ready pose over "
+                      << VR_RAMP_SECONDS << " s; encoder stays in mode 1 (D-98)" << std::endl;
+          }
         }
-      } else if (release && (vr_state_ == VrState::ACTIVE || vr_state_ == VrState::RAMP_IN)) {
-        BeginVrRamp(VrState::RAMP_OUT, now);
-        std::cout << "[ZMQManager] VR 3-point: released, ramping to the default pose over "
-                  << VR_RAMP_SECONDS << " s before encoder mode 0 (BUG-125)" << std::endl;
       }
 
       if (vr_state_ == VrState::OFF) {
@@ -784,7 +1133,7 @@ class ZMQManager : public InputInterface {
       }
 
       const double elapsed = std::chrono::duration<double>(now - vr_ramp_start_).count();
-      const double u = std::clamp(elapsed / VR_RAMP_SECONDS, 0.0, 1.0);
+      const double u = std::clamp(elapsed / vr_ramp_seconds_, 0.0, 1.0);
       const double alpha = u * u * (3.0 - 2.0 * u);  // smoothstep
 
       switch (vr_state_) {
@@ -804,13 +1153,18 @@ class ZMQManager : public InputInterface {
             BlendVr(vr_target_position_, vr_target_orientation_, alpha, /*align_to_end=*/true);
           }
           break;
-        case VrState::RAMP_OUT:
-          BlendVr(kDefaultVrPosition, kDefaultVrOrientation, alpha, /*align_to_end=*/false);
+        case VrState::RAMP_HOME:
           if (u >= 1.0) {
-            vr_state_ = VrState::OFF;
-            has_vr_3point_control_ = false;  // encoder -> mode 0 below
-            return;
+            vr_state_ = VrState::HOLD;
+            vr_at_ready_ = true;
+            vr_applied_position_ = kReadyVrPosition;
+            vr_applied_orientation_ = kReadyVrOrientation;
+            std::cout << "[ZMQManager] VR 3-point: holding the ready pose" << std::endl;
+          } else {
+            BlendVr(kReadyVrPosition, kReadyVrOrientation, alpha, /*align_to_end=*/false);
           }
+          break;
+        case VrState::HOLD:
           break;
         case VrState::OFF:
           return;
@@ -827,8 +1181,9 @@ class ZMQManager : public InputInterface {
       has_vr_3point_control_ = true;
     }
 
-    /// Start a ramp from the pose currently applied (the defaults when OFF).
-    void BeginVrRamp(VrState next, std::chrono::steady_clock::time_point now) {
+    /// Start a ramp from the pose currently applied (the defaults when OFF:
+    /// close to where encoder mode 0 holds the arms).
+    void BeginVrRamp(VrState next, std::chrono::steady_clock::time_point now, double seconds) {
       if (vr_state_ == VrState::OFF) {
         vr_applied_position_ = kDefaultVrPosition;
         vr_applied_orientation_ = kDefaultVrOrientation;
@@ -836,7 +1191,9 @@ class ZMQManager : public InputInterface {
       vr_ramp_from_position_ = vr_applied_position_;
       vr_ramp_from_orientation_ = vr_applied_orientation_;
       vr_ramp_start_ = now;
+      vr_ramp_seconds_ = seconds;
       vr_state_ = next;
+      vr_at_ready_ = false;
     }
 
     /// vr_applied_* = blend(ramp_from, to, alpha); orientations by shortest-arc SLERP.
@@ -845,7 +1202,7 @@ class ZMQManager : public InputInterface {
     /// ROS route sends whichever sign rotation_matrix_to_quat_d produces. So the
     /// shortest-arc flip is put on the end the encoder does NOT see in mode 1:
     /// a ramp-in ends exactly on the commanded quaternion (`align_to_end`), and a
-    /// ramp-out starts exactly on the last applied one.
+    /// ramp home starts exactly on the last applied one.
     void BlendVr(const std::array<double, 9>& to_position,
                  const std::array<double, 12>& to_orientation, double alpha,
                  bool align_to_end) {
@@ -872,11 +1229,23 @@ class ZMQManager : public InputInterface {
       }
     }
 
-    /// Drop 3-point control at once, with no ramp: for stop, emergency stop and
-    /// mode switches, where control of the arms is ending or changing hands.
+    /// Drop 3-point control at once, with no ramp, and forget any stall, latch or
+    /// deferred switch: for stop, emergency stop and mode switches, where control
+    /// of the arms is ending or changing hands.
     void ResetVr3Point() {
       vr_state_ = VrState::OFF;
       has_vr_3point_control_ = false;
+      vr_at_ready_ = false;
+      vr_await_change_ = false;
+      stalled_ = false;
+      planner_stream_seen_ = false;
+      facing_reanchor_pending_ = false;
+      facing_offset_yaw_ = 0.0;
+      pending_streamed_switch_ = false;
+      for (auto* h : {&left_hand_ch_, &right_hand_ch_}) {
+        h->ramping = false;
+        h->await_change = false;
+      }
     }
 
     // Callback handlers - just update buffer, no queue
@@ -887,11 +1256,13 @@ class ZMQManager : public InputInterface {
       
       if (hdr.fields.empty() || bufs.empty()) return;
       
-      int start_idx = -1, stop_idx = -1, planner_idx = -1;
+      int start_idx = -1, stop_idx = -1, planner_idx = -1, rearm_idx = -1, ready_idx = -1;
       for (size_t i = 0; i < hdr.fields.size(); ++i) {
         if (hdr.fields[i].name == "start") start_idx = static_cast<int>(i);
         else if (hdr.fields[i].name == "stop") stop_idx = static_cast<int>(i);
         else if (hdr.fields[i].name == "planner") planner_idx = static_cast<int>(i);
+        else if (hdr.fields[i].name == "rearm") rearm_idx = static_cast<int>(i);
+        else if (hdr.fields[i].name == "ready") ready_idx = static_cast<int>(i);
       }
       
       if (start_idx < 0 || stop_idx < 0 || planner_idx < 0) {
@@ -958,8 +1329,32 @@ class ZMQManager : public InputInterface {
         }
       }
       
+      // Optional D-98 operator fields (bool/u8/i32). Only an operator tool sets
+      // them; a publisher's normal stream never does.
+      auto decode_flag = [&](int idx) -> bool {
+        if (idx < 0) return false;
+        const auto& buf = bufs[idx];
+        const auto& field = hdr.fields[idx];
+        if ((field.dtype == "bool" || field.dtype == "u8") && buf.size >= sizeof(uint8_t)) {
+          uint8_t val = 0;
+          std::memcpy(&val, buf.data, sizeof(uint8_t));
+          return val != 0;
+        }
+        if (field.dtype == "i32" && buf.size >= sizeof(int32_t)) {
+          int32_t val = 0;
+          std::memcpy(&val, buf.data, sizeof(int32_t));
+          if (needs_swap) val = byte_swap(val);
+          return val != 0;
+        }
+        return false;
+      };
+      const bool rearm = decode_flag(rearm_idx);
+      const bool ready = decode_flag(ready_idx);
+
       // Update buffer with OR logic to accumulate start/stop signals
       std::lock_guard<std::mutex> lock(command_mutex_);
+      command_rearm_ = command_rearm_ || rearm;
+      command_ready_ = command_ready_ || ready;
       
       // If starting new accumulation cycle, reset start/stop
       if (!latest_command_.valid) {
@@ -1182,10 +1577,9 @@ class ZMQManager : public InputInterface {
             left_hand_joints_data[i] = val;
           }
         }
+        // Recorded only: the input thread applies it (ApplyHandCommand), so a
+        // stall holds the hands and a rearm can latch them (D-98, BUG-126).
         msg.left_hand_joints = left_hand_joints_data;
-
-        // Push into left hand joint buffer
-        left_hand_joint_.SetData(left_hand_joints_data);
       }
 
       // Optional: right_hand_joints (7 DOF, decode based on dtype)
@@ -1213,10 +1607,9 @@ class ZMQManager : public InputInterface {
             right_hand_joints_data[i] = val;
           }
         }
+        // Recorded only: the input thread applies it (ApplyHandCommand), so a
+        // stall holds the hands and a rearm can latch them (D-98, BUG-126).
         msg.right_hand_joints = right_hand_joints_data;
-
-        // Push into right hand joint buffer
-        right_hand_joint_.SetData(right_hand_joints_data);
       }
 
       // Decode VR 3-point tracking data if present (9 doubles for position, 12 doubles for orientation, 3 doubles for compliance)
@@ -1442,6 +1835,30 @@ class ZMQManager : public InputInterface {
     std::array<double, 12> vr_applied_orientation_ = kDefaultVrOrientation;
     std::array<double, 9> vr_ramp_from_position_ = kDefaultVrPosition;   ///< Ramp start.
     std::array<double, 12> vr_ramp_from_orientation_ = kDefaultVrOrientation;
+    double vr_ramp_seconds_ = VR_RAMP_SECONDS;  ///< Length of the ramp in progress.
+    bool vr_at_ready_ = false;                  ///< HOLD is holding the ready pose.
+
+    // ------------------------------------------------------------------
+    // D-98: stall / rearm / ready. Input thread only, except the command_*
+    // flags, which the command callback sets under command_mutex_.
+    // ------------------------------------------------------------------
+    bool stalled_ = false;              ///< Planner timed out; holding until rearmed.
+    bool planner_stream_seen_ = false;  ///< A planner frame was applied since control began.
+    bool rearm_request_ = false;        ///< Per-frame: key 'u' or command rearm.
+    bool ready_request_ = false;        ///< Per-frame: key 'y' or command ready.
+    const char* rearm_source_ = "";
+    const char* ready_source_ = "";
+    bool command_rearm_ = false;        ///< Accumulated by OnCommandReceived.
+    bool command_ready_ = false;
+    bool pending_streamed_switch_ = false;  ///< STREAMED requested; going home first.
+    bool vr_await_change_ = false;      ///< After a rearm: hold until the command moves.
+    bool vr_latch_set_ = false;
+    std::array<double, 9> vr_latch_position_{};
+    std::array<double, 12> vr_latch_orientation_{};
+    bool facing_reanchor_pending_ = false;  ///< Next frame's facing := the held heading.
+    double facing_offset_yaw_ = 0.0;        ///< Added to every facing/movement after a rearm.
+    HandChannel left_hand_ch_;
+    HandChannel right_hand_ch_;
 };
 
 #endif // ZMQ_MANAGER_HPP

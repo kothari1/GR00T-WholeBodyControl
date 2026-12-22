@@ -31,9 +31,16 @@
  *                  sleep `seconds` (the publish period).
  *   op 1 IDLE    : deliver nothing; tick both every 10 ms for `seconds`, logging
  *                  every tick (stale command / publisher kill).
- *   op 2 COMMAND : zmq bytes are a `command` frame; deliver, tick, log. (Unused
- *                  by the AORA fixture: a switch to STREAMED_MOTION needs loaded
- *                  reference motions, so ManagedMode switches are a live test.)
+ *   op 2 COMMAND : zmq bytes are a `command` frame; deliver, tick, log. (The AORA
+ *                  fixture sends `rearm`/`ready` this way; a switch to
+ *                  STREAMED_MOTION needs loaded reference motions, so ManagedMode
+ *                  switches stay a live test.)
+ *   op 3 KEY     : zmq bytes are deploy-terminal keys (e.g. "u", "y"), queued into
+ *                  ZMQManager's stdin buffer exactly as typed; tick, log, then
+ *                  sleep `seconds`.
+ *
+ * Every row also carries the manager's D-98 `stalled` flag and the index of the
+ * fixture record it was logged under (`rec`).
  *
  * Output CSV: one row per (tick, route).
  */
@@ -160,14 +167,14 @@ struct RouteState {
 };
 
 void write_row(std::ofstream& out, long tick, const char* route, double t, InputInterface& iface,
-               RouteState& st, int vr_state) {
+               RouteState& st, int vr_state, int stalled, size_t rec) {
   auto [has_vr, pos] = iface.GetVR3PointPosition();
   auto orn = iface.GetVR3PointOrientation().second;
   auto [has_l, lh] = iface.GetHandPose(true);
   auto [has_r, rh] = iface.GetHandPose(false);
   auto ms = st.movement.GetDataWithTime().data;
   out << tick << ',' << route << ',' << std::setprecision(17) << t << ',' << (has_vr ? 1 : 0) << ','
-      << st.current_motion->GetEncodeMode() << ',' << vr_state;
+      << st.current_motion->GetEncodeMode() << ',' << vr_state << ',' << stalled;
   for (double v : pos) out << ',' << v;
   for (double v : orn) out << ',' << v;
   out << ',' << (has_l ? 1 : 0);
@@ -177,18 +184,18 @@ void write_row(std::ofstream& out, long tick, const char* route, double t, Input
   out << ',' << ms->locomotion_mode;
   for (double v : ms->movement_direction) out << ',' << v;
   for (double v : ms->facing_direction) out << ',' << v;
-  out << ',' << ms->movement_speed << ',' << ms->height << '\n';
+  out << ',' << ms->movement_speed << ',' << ms->height << ',' << rec << '\n';
 }
 
 void write_header(std::ofstream& out) {
-  out << "tick,route,t,has_vr,encode_mode,vr_state";
+  out << "tick,route,t,has_vr,encode_mode,vr_state,stalled";
   for (int i = 0; i < 9; ++i) out << ",p" << i;
   for (int i = 0; i < 12; ++i) out << ",q" << i;
   out << ",has_lh";
   for (int i = 0; i < 7; ++i) out << ",lh" << i;
   out << ",has_rh";
   for (int i = 0; i < 7; ++i) out << ",rh" << i;
-  out << ",loco_mode,mv0,mv1,mv2,fc0,fc1,fc2,speed,height\n";
+  out << ",loco_mode,mv0,mv1,mv2,fc0,fc1,fc2,speed,height,rec\n";
 }
 
 }  // namespace
@@ -258,7 +265,8 @@ int main(int argc, char** argv) {
 
   long tick = 0;
   int failures = 0;
-  for (const auto& r : records) {
+  for (size_t rec_idx = 0; rec_idx < records.size(); ++rec_idx) {
+    const auto& r = records[rec_idx];
     if (r.op == 0 || r.op == 2) {
       if (!r.ros.empty() && !publish_ros(r.ros)) {
         std::cerr << "ROS message not received at tick " << tick << std::endl;
@@ -271,8 +279,9 @@ int main(int argc, char** argv) {
       ros_st.tick(*ros);
       zmq_st.tick(*zmqm);
       const double t = now_s();
-      write_row(out, tick, "ros", t, *ros, ros_st, -1);
-      write_row(out, tick, "zmq", t, *zmqm, zmq_st, static_cast<int>(zmqm->vr_state_));
+      write_row(out, tick, "ros", t, *ros, ros_st, -1, -1, rec_idx);
+      write_row(out, tick, "zmq", t, *zmqm, zmq_st, static_cast<int>(zmqm->vr_state_),
+                zmqm->stalled_ ? 1 : 0, rec_idx);
       ++tick;
       if (r.seconds > 0.0) {
         std::this_thread::sleep_for(std::chrono::duration<double>(r.seconds));
@@ -283,10 +292,23 @@ int main(int argc, char** argv) {
         ros_st.tick(*ros);
         zmq_st.tick(*zmqm);
         const double t = now_s();
-        write_row(out, tick, "ros", t, *ros, ros_st, -1);
-        write_row(out, tick, "zmq", t, *zmqm, zmq_st, static_cast<int>(zmqm->vr_state_));
+        write_row(out, tick, "ros", t, *ros, ros_st, -1, -1, rec_idx);
+        write_row(out, tick, "zmq", t, *zmqm, zmq_st, static_cast<int>(zmqm->vr_state_),
+                zmqm->stalled_ ? 1 : 0, rec_idx);
         ++tick;
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      }
+    } else if (r.op == 3) {
+      for (uint8_t c : r.zmq) zmqm->PushStdinChar(static_cast<char>(c));
+      ros_st.tick(*ros);
+      zmq_st.tick(*zmqm);
+      const double t = now_s();
+      write_row(out, tick, "ros", t, *ros, ros_st, -1, -1, rec_idx);
+      write_row(out, tick, "zmq", t, *zmqm, zmq_st, static_cast<int>(zmqm->vr_state_),
+                zmqm->stalled_ ? 1 : 0, rec_idx);
+      ++tick;
+      if (r.seconds > 0.0) {
+        std::this_thread::sleep_for(std::chrono::duration<double>(r.seconds));
       }
     } else {
       std::cerr << "unknown op " << int(r.op) << std::endl;
